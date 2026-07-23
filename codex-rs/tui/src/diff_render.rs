@@ -879,19 +879,31 @@ fn push_wrapped_diff_line_inner_with_theme_and_color_level(
     let gutter_style = style_gutter_for(kind, theme, color_level);
 
     // When we have syntax spans, compose them with the diff style for a richer
-    // view. The sign character keeps the diff color; content gets syntax colors
-    // with an overlay modifier for delete lines (dim).
+    // view. Dark rich-color diffs use the terminal's default foreground so syntax
+    // colors do not disappear into the tinted line background. ANSI-16 and
+    // light-terminal behavior retain their existing syntax styling.
     if let Some(syn_spans) = syntax_spans {
         let gutter = format!("{ln_str:>gutter_width$} ");
         let sign = format!("{sign_char}");
         let styled: Vec<RtSpan<'static>> = syn_spans
             .iter()
             .map(|sp| {
-                let style = if matches!(kind, DiffLineType::Delete) {
-                    sp.style.add_modifier(Modifier::DIM)
-                } else {
-                    sp.style
-                };
+                let mut style = sp.style;
+                if matches!(
+                    (theme, color_level),
+                    (
+                        DiffTheme::Dark,
+                        DiffColorLevel::TrueColor | DiffColorLevel::Ansi256
+                    )
+                ) {
+                    style.fg = None;
+                    // Keep the line-level background visible instead of letting
+                    // a syntax theme's token background cover it.
+                    style.bg = None;
+                    style.remove_modifier(Modifier::DIM);
+                } else if matches!(kind, DiffLineType::Delete) {
+                    style.add_modifier(Modifier::DIM);
+                }
                 RtSpan::styled(sp.content.clone().into_owned(), style)
             })
             .collect();
@@ -1206,7 +1218,9 @@ fn light_del_num_bg(color_level: RichDiffColorLevel) -> Color {
 
 /// Line-number gutter style.  On light backgrounds the gutter has an opaque
 /// tinted background so numbers contrast against the pastel line fill.  On
-/// dark backgrounds a simple `DIM` modifier is sufficient.
+/// dark ANSI-16 backgrounds a simple `DIM` modifier is sufficient. Rich dark
+/// diffs use the terminal's default foreground for contrast against the
+/// tinted line background.
 fn style_gutter_for(kind: DiffLineType, theme: DiffTheme, color_level: DiffColorLevel) -> Style {
     match (
         theme,
@@ -1225,6 +1239,10 @@ fn style_gutter_for(kind: DiffLineType, theme: DiffTheme, color_level: DiffColor
         (DiffTheme::Light, DiffLineType::Delete, Some(level)) => Style::default()
             .fg(light_gutter_fg(color_level))
             .bg(light_del_num_bg(level)),
+        (DiffTheme::Dark, _, Some(RichDiffColorLevel::TrueColor))
+        | (DiffTheme::Dark, _, Some(RichDiffColorLevel::Ansi256)) => {
+            Style::default()
+        }
         _ => style_gutter_dim(),
     }
 }
@@ -1259,9 +1277,10 @@ fn style_sign_del(
 ///
 /// Foreground-only on ANSI-16.  On rich levels, uses the pre-resolved
 /// background from `diff_backgrounds` — which is the theme scope color when
-/// available, or the hardcoded palette otherwise.  Dark themes add an
-/// explicit green foreground for readability over the tinted background;
-/// light themes rely on the default (dark) foreground against the pastel.
+/// available, or the hardcoded palette otherwise. Dark rich-color themes add
+/// the terminal's default foreground for readability over the tinted
+/// background; light themes rely on the default (dark) foreground against the
+/// pastel.
 ///
 /// When no background is resolved (e.g. a theme that defines no diff
 /// scopes and the fallback palette is somehow empty), the style degrades
@@ -1277,12 +1296,12 @@ fn style_add(
         | (DiffTheme::Light, DiffColorLevel::Ansi256, Some(bg)) => Style::default().bg(bg),
         (DiffTheme::Dark, DiffColorLevel::TrueColor, Some(bg))
         | (DiffTheme::Dark, DiffColorLevel::Ansi256, Some(bg)) => {
-            Style::default().fg(Color::Green).bg(bg)
+            Style::default().bg(bg)
         }
         (DiffTheme::Light, DiffColorLevel::TrueColor, None)
         | (DiffTheme::Light, DiffColorLevel::Ansi256, None) => Style::default(),
         (DiffTheme::Dark, DiffColorLevel::TrueColor, None)
-        | (DiffTheme::Dark, DiffColorLevel::Ansi256, None) => Style::default().fg(Color::Green),
+        | (DiffTheme::Dark, DiffColorLevel::Ansi256, None) => Style::default(),
     }
 }
 
@@ -1301,12 +1320,12 @@ fn style_del(
         | (DiffTheme::Light, DiffColorLevel::Ansi256, Some(bg)) => Style::default().bg(bg),
         (DiffTheme::Dark, DiffColorLevel::TrueColor, Some(bg))
         | (DiffTheme::Dark, DiffColorLevel::Ansi256, Some(bg)) => {
-            Style::default().fg(Color::Red).bg(bg)
+            Style::default().bg(bg)
         }
         (DiffTheme::Light, DiffColorLevel::TrueColor, None)
         | (DiffTheme::Light, DiffColorLevel::Ansi256, None) => Style::default(),
         (DiffTheme::Dark, DiffColorLevel::TrueColor, None)
-        | (DiffTheme::Dark, DiffColorLevel::Ansi256, None) => Style::default().fg(Color::Red),
+        | (DiffTheme::Dark, DiffColorLevel::Ansi256, None) => Style::default(),
     }
 }
 
@@ -1886,7 +1905,7 @@ mod tests {
                 DiffTheme::Dark,
                 DiffColorLevel::TrueColor
             ),
-            style_gutter_dim()
+            Style::default()
         );
         assert_eq!(
             style_gutter_for(
@@ -1894,8 +1913,95 @@ mod tests {
                 DiffTheme::Dark,
                 DiffColorLevel::TrueColor
             ),
-            style_gutter_dim()
+            Style::default()
         );
+    }
+
+    #[test]
+    fn dark_rich_diff_content_uses_default_foreground_for_contrast() {
+        for color_level in [DiffColorLevel::TrueColor, DiffColorLevel::Ansi256] {
+            let backgrounds = fallback_diff_backgrounds(DiffTheme::Dark, color_level);
+            let add = style_add(DiffTheme::Dark, color_level, backgrounds);
+            let del = style_del(DiffTheme::Dark, color_level, backgrounds);
+
+            assert_eq!(add.fg, None);
+            assert_eq!(del.fg, None);
+            assert!(add.bg.is_some());
+            assert!(del.bg.is_some());
+            assert_eq!(
+                style_gutter_for(DiffLineType::Insert, DiffTheme::Dark, color_level).fg,
+                None
+            );
+            assert_eq!(
+                style_gutter_for(DiffLineType::Delete, DiffTheme::Dark, color_level).fg,
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn dark_rich_syntax_diff_clears_token_colors_and_dim() {
+        let syntax_style = Style::default()
+            .fg(Color::Yellow)
+            .bg(Color::Blue)
+            .add_modifier(Modifier::DIM);
+        let syntax_spans = vec![RtSpan::styled("deleted token", syntax_style)];
+
+        for color_level in [DiffColorLevel::TrueColor, DiffColorLevel::Ansi256] {
+            let lines = push_wrapped_diff_line_inner_with_theme_and_color_level(
+                /*line_number*/ 1,
+                DiffLineType::Delete,
+                "deleted token",
+                /*width*/ 80,
+                line_number_width(/*max_line_number*/ 1),
+                Some(&syntax_spans),
+                DiffTheme::Dark,
+                color_level,
+                fallback_diff_backgrounds(DiffTheme::Dark, color_level),
+            );
+            let content_style = lines[0]
+                .spans
+                .last()
+                .expect("syntax content span should be present")
+                .style;
+
+            assert_eq!(content_style.fg, None);
+            assert_eq!(content_style.bg, None);
+            assert!(!content_style.add_modifier.contains(Modifier::DIM));
+        }
+    }
+
+    #[test]
+    fn ui_snapshot_dark_rich_diff_contrast() {
+        let syntax_style = Style::default()
+            .fg(Color::Yellow)
+            .bg(Color::Blue)
+            .add_modifier(Modifier::DIM);
+        let syntax_spans = vec![RtSpan::styled("deleted token", syntax_style)];
+        let mut lines = push_wrapped_diff_line_inner_with_theme_and_color_level(
+            /*line_number*/ 1,
+            DiffLineType::Insert,
+            "added plain text",
+            /*width*/ 60,
+            line_number_width(/*max_line_number*/ 1),
+            /*syntax_spans*/ None,
+            DiffTheme::Dark,
+            DiffColorLevel::TrueColor,
+            fallback_diff_backgrounds(DiffTheme::Dark, DiffColorLevel::TrueColor),
+        );
+        lines.extend(push_wrapped_diff_line_inner_with_theme_and_color_level(
+            /*line_number*/ 2,
+            DiffLineType::Delete,
+            "deleted token",
+            /*width*/ 60,
+            line_number_width(/*max_line_number*/ 2),
+            Some(&syntax_spans),
+            DiffTheme::Dark,
+            DiffColorLevel::TrueColor,
+            fallback_diff_backgrounds(DiffTheme::Dark, DiffColorLevel::TrueColor),
+        ));
+
+        snapshot_lines("dark_rich_diff_contrast", lines, /*width*/ 60, /*height*/ 4);
     }
 
     #[test]
